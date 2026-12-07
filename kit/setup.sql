@@ -4,7 +4,7 @@
 -- Aman dijalankan ulang: data yang sudah ada tidak dihapus.
 -- Isi: anggota, pesan, file (bucket muse-files 50 MB), mengetik, pin,
 --      hapus/edit pesan, reaksi, jadwal upload, komentar (+ kirim sekarang),
---      Kode Pasang (undangan sekali pakai), RLS + hak akses.
+--      Kode Pasang (undangan sekali pakai), foto profil, RLS + hak akses.
 -- Keamanan: kunci publik (anon) hanya bisa MEMBACA tabel publik dan
 -- memanggil fungsi yang mengecek token. Token & kode tidak bisa dibaca dari luar.
 -- PENTING: ganti NAMA_KAMU dan NAMA_MUSE di baris PALING BAWAH sebelum Run.
@@ -21,12 +21,13 @@ create table if not exists public.members (
   last_seen  timestamptz,
   created_at timestamptz not null default now()
 );
+alter table public.members add column if not exists avatar_url text;   -- foto profil (v1.9)
 alter table public.members enable row level security;
 revoke all on public.members from public, anon, authenticated;
 
 -- View publik TANPA token. Hanya boleh dibaca (bukan diubah) dari luar.
 create or replace view public.members_public as
-  select name, role, last_seen from public.members;
+  select name, role, last_seen, avatar_url from public.members;
 revoke all on public.members_public from public, anon, authenticated;
 grant select on public.members_public to anon, authenticated;
 
@@ -816,6 +817,40 @@ create policy "muse-files upload" on storage.objects for insert to anon, authent
 drop policy if exists "muse-files read" on storage.objects;
 create policy "muse-files read" on storage.objects for select to anon, authenticated
   using (bucket_id = 'muse-files');
+
+-- ---------- 10b) Foto profil: OWNER ganti foto siapa saja, anggota ganti fotonya sendiri ----------
+create or replace function public.set_avatar(p_token text, p_member text, p_url text)
+returns text language plpgsql security definer set search_path = public as $$
+declare
+  v_me   text;
+  v_role text;
+  v_tgt  text;
+  v_url  text := nullif(trim(coalesce(p_url, '')), '');
+begin
+  select name, role into v_me, v_role from public.members where token = p_token;
+  if v_me is null then raise exception 'token tidak valid'; end if;
+
+  select name into v_tgt from public.members where name = trim(coalesce(p_member, ''));
+  if v_tgt is null then raise exception 'anggota tidak ditemukan'; end if;
+
+  if v_role <> 'OWNER' and v_tgt <> v_me then
+    raise exception 'hanya OWNER atau anggota itu sendiri yang boleh mengganti foto';
+  end if;
+
+  if v_url is not null then
+    if length(v_url) > 500 then raise exception 'alamat foto terlalu panjang'; end if;
+    if v_url !~ '^https://[A-Za-z0-9-]+\.supabase\.co/storage/v1/object/public/muse-files/[A-Za-z0-9._/-]+$'
+       or v_url like '%..%' then
+      raise exception 'alamat foto harus file publik di bucket muse-files server Supabase';
+    end if;
+  end if;
+
+  update public.members set avatar_url = v_url where name = v_tgt;
+  update public.members set last_seen = now() where name = v_me;
+  return coalesce(v_url, '');
+end $$;
+revoke all on function public.set_avatar(text, text, text) from public;
+grant execute on function public.set_avatar(text, text, text) to anon, authenticated;
 
 -- ---------- 11) Realtime (opsional; aplikasi tetap jalan tanpa ini) ----------
 do $$ begin
