@@ -4,7 +4,8 @@
 -- Aman dijalankan ulang: data yang sudah ada tidak dihapus.
 -- Isi: anggota, pesan, file (bucket muse-files 50 MB), mengetik, pin,
 --      hapus/edit pesan, reaksi, jadwal upload, komentar (+ kirim sekarang),
---      Kode Pasang (undangan sekali pakai), foto profil, RLS + hak akses.
+--      Kode Pasang (undangan sekali pakai), foto profil, grup khusus,
+--      komentar Instagram & Facebook, RLS + hak akses.
 -- Keamanan: kunci publik (anon) hanya bisa MEMBACA tabel publik dan
 -- memanggil fungsi yang mengecek token. Token & kode tidak bisa dibaca dari luar.
 -- PENTING: ganti NAMA_KAMU dan NAMA_MUSE di baris PALING BAWAH sebelum Run.
@@ -645,7 +646,7 @@ grant execute on function public.set_channel_owner(text, text, text) to anon, au
 create table if not exists public.komentar (
   kode          text primary key,
   channel       text not null,
-  platform      text not null check (platform in ('yt', 'tiktok')),
+  platform      text not null check (platform in ('yt', 'tiktok', 'ig', 'fb')),
   video_id      text not null default '',
   judul_video   text not null default '',
   penulis       text not null default '',
@@ -700,7 +701,7 @@ declare v_name text; v_prev text;
 begin
   v_name := public.komentar_claim(p_token, p_channel);
   if p_kode is null or p_kode !~ '^[A-Za-z0-9_-]{1,40}$' then raise exception 'kode tidak valid'; end if;
-  if p_platform is null or p_platform not in ('yt', 'tiktok') then raise exception 'platform harus yt/tiktok'; end if;
+  if p_platform is null or p_platform not in ('yt', 'tiktok', 'ig', 'fb') then raise exception 'platform harus yt/tiktok/ig/fb'; end if;
   if p_isi is null or length(trim(p_isi)) = 0 or length(p_isi) > 2000 then raise exception 'isi komentar tidak valid'; end if;
   if length(coalesce(p_draf, '')) > 1500 then raise exception 'draf terlalu panjang'; end if;
   if coalesce(p_video_id, '') !~ '^[A-Za-z0-9_-]{0,40}$' then raise exception 'video_id tidak valid'; end if;
@@ -860,6 +861,333 @@ do $$ begin
     execute 'alter publication supabase_realtime add table public.messages';
   end if;
 end $$;
+
+-- =====================================================================
+-- Muse Talk v2.0 — GRUP KHUSUS + KOMENTAR INSTAGRAM & FACEBOOK
+-- Aman dijalankan ulang (idempotent). Tidak menghapus chat, anggota, atau token.
+-- Isi:
+--   * Grup khusus: OWNER membuat grup berisi anggota pilihan saja.
+--     Nama ruang grup = 'grup:<nomor>'. Hanya anggota grup itu (+ OWNER) yang bisa
+--     melihat, membaca, mengetik, memberi reaksi, dan mengirim di grup itu.
+--     Dicek di SERVER (RLS + trigger), bukan cuma di aplikasi.
+--     Aplikasi/skrip mengirim token di header 'x-muse-token' supaya server tahu siapa
+--     yang membaca. Tanpa header itu, pesan grup tidak terlihat sama sekali.
+--   * Ruang "Muse Talk" dan ruang pribadi TIDAK berubah.
+--   * Komentar: platform boleh 'yt', 'tiktok', 'ig' (Instagram), 'fb' (Facebook).
+-- =====================================================================
+
+-- ---------- 1) Tabel grup (tertutup total dari luar; lewat fungsi bertoken) ----------
+create table if not exists public.grup (
+  id          bigserial primary key,
+  nama        text not null,
+  dibuat_oleh text,
+  dibuat      timestamptz not null default now()
+);
+create table if not exists public.grup_anggota (
+  grup_id     bigint not null references public.grup(id) on delete cascade,
+  member_name text not null,
+  primary key (grup_id, member_name)
+);
+create index if not exists grup_anggota_member_idx on public.grup_anggota(member_name);
+alter table public.grup enable row level security;
+alter table public.grup_anggota enable row level security;
+revoke all on public.grup from public, anon, authenticated;
+revoke all on public.grup_anggota from public, anon, authenticated;
+revoke all on sequence public.grup_id_seq from public, anon, authenticated;
+
+-- ---------- 2) Pembantu ----------
+-- Token pembaca dari header 'x-muse-token' (diisi PostgREST ke request.headers).
+create or replace function public._token_header()
+returns text language plpgsql stable security definer set search_path = public as $$
+declare h text := current_setting('request.headers', true);
+begin
+  if h is null or length(h) = 0 then return null; end if;
+  return nullif(h::json ->> 'x-muse-token', '');
+exception when others then return null;
+end $$;
+revoke all on function public._token_header() from public, anon, authenticated;
+
+-- Nomor grup dari nama ruang 'grup:<n>' (null kalau bukan ruang grup).
+create or replace function public._grup_id(p_room text)
+returns bigint language sql immutable set search_path = public as $$
+  select case when p_room ~ '^grup:[0-9]{1,18}$' then substring(p_room from 6)::bigint end;
+$$;
+revoke all on function public._grup_id(text) from public;
+grant execute on function public._grup_id(text) to anon, authenticated;
+
+-- Boleh anggota bernama p_name memakai ruang p_room?  (ruang non-grup selalu boleh)
+create or replace function public._anggota_boleh(p_name text, p_room text)
+returns boolean language plpgsql stable security definer set search_path = public as $$
+declare v_id bigint; v_role text;
+begin
+  if p_room is null or p_room not like 'grup:%' then return true; end if;
+  v_id := public._grup_id(p_room);
+  if v_id is null or not exists (select 1 from public.grup g where g.id = v_id) then return false; end if;
+  select role into v_role from public.members where name = p_name;
+  if v_role is null then return false; end if;
+  if v_role = 'OWNER' then return true; end if;
+  return exists (select 1 from public.grup_anggota a where a.grup_id = v_id and a.member_name = p_name);
+end $$;
+revoke all on function public._anggota_boleh(text, text) from public, anon, authenticated;
+
+-- Dipakai RLS: boleh si PEMBACA (token di header) melihat ruang ini?
+create or replace function public._boleh_ruang(p_room text)
+returns boolean language plpgsql stable security definer set search_path = public as $$
+declare v_name text;
+begin
+  if p_room is null or p_room not like 'grup:%' then return true; end if;
+  select name into v_name from public.members where token = public._token_header();
+  if v_name is null then return false; end if;
+  return public._anggota_boleh(v_name, p_room);
+end $$;
+revoke all on function public._boleh_ruang(text) from public;
+grant execute on function public._boleh_ruang(text) to anon, authenticated;
+
+create or replace function public._boleh_reaksi(p_message_id bigint)
+returns boolean language plpgsql stable security definer set search_path = public as $$
+declare v_room text;
+begin
+  select room into v_room from public.messages where id = p_message_id;
+  if v_room is null or v_room not like 'grup:%' then return true; end if;
+  return public._boleh_ruang(v_room);
+end $$;
+revoke all on function public._boleh_reaksi(bigint) from public;
+grant execute on function public._boleh_reaksi(bigint) to anon, authenticated;
+
+-- ---------- 3) Aturan baca (RLS) ----------
+-- Semua aturan SELECT lama di tabel ini diganti satu aturan baru (ruang biasa tetap terbuka).
+do $$
+declare t text; p record;
+begin
+  foreach t in array array['messages', 'typing', 'pins', 'reactions'] loop
+    if to_regclass('public.' || t) is null then continue; end if;
+    for p in select policyname from pg_policies
+              where schemaname = 'public' and tablename = t and cmd in ('SELECT', 'ALL') loop
+      execute format('drop policy if exists %I on public.%I', p.policyname, t);
+    end loop;
+    execute format('alter table public.%I enable row level security', t);
+    if t = 'reactions' then
+      execute 'create policy "read reactions" on public.reactions for select to anon, authenticated using (public._boleh_reaksi(message_id))';
+    else
+      execute format('create policy %I on public.%I for select to anon, authenticated using (public._boleh_ruang(room))', 'read ' || t, t);
+    end if;
+  end loop;
+end $$;
+
+-- ---------- 4) Penjaga tulis (trigger) ----------
+create or replace function public._jaga_ruang_grup()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if new.room like 'grup:%' and not public._anggota_boleh(new.member_name, new.room) then
+    raise exception 'bukan anggota grup ini';
+  end if;
+  return new;
+end $$;
+revoke all on function public._jaga_ruang_grup() from public, anon, authenticated;
+drop trigger if exists trg_jaga_grup on public.messages;
+create trigger trg_jaga_grup before insert or update of room on public.messages
+  for each row execute function public._jaga_ruang_grup();
+do $$ begin
+  if to_regclass('public.typing') is not null then
+    execute 'drop trigger if exists trg_jaga_grup on public.typing';
+    execute 'create trigger trg_jaga_grup before insert or update on public.typing for each row execute function public._jaga_ruang_grup()';
+  end if;
+end $$;
+
+create or replace function public._jaga_reaksi_grup()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare v_room text;
+begin
+  select room into v_room from public.messages where id = new.message_id;
+  if v_room like 'grup:%' and not public._anggota_boleh(new.member_name, v_room) then
+    raise exception 'bukan anggota grup ini';
+  end if;
+  return new;
+end $$;
+revoke all on function public._jaga_reaksi_grup() from public, anon, authenticated;
+do $$ begin
+  if to_regclass('public.reactions') is not null then
+    execute 'drop trigger if exists trg_jaga_grup on public.reactions';
+    execute 'create trigger trg_jaga_grup before insert on public.reactions for each row execute function public._jaga_reaksi_grup()';
+  end if;
+end $$;
+
+-- Nama anggota tidak boleh diawali 'grup:' (supaya tidak tertukar dengan ruang grup).
+create or replace function public._jaga_nama_anggota()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if lower(new.name) like 'grup:%' then raise exception 'nama anggota tidak boleh diawali "grup:"'; end if;
+  return new;
+end $$;
+revoke all on function public._jaga_nama_anggota() from public, anon, authenticated;
+drop trigger if exists trg_jaga_nama on public.members;
+create trigger trg_jaga_nama before insert or update of name on public.members
+  for each row execute function public._jaga_nama_anggota();
+
+-- Anggota dihapus -> keluar dari semua grup.
+create or replace function public._keluar_grup_saat_hapus()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  delete from public.grup_anggota where member_name = old.name;
+  return old;
+end $$;
+revoke all on function public._keluar_grup_saat_hapus() from public, anon, authenticated;
+drop trigger if exists trg_keluar_grup on public.members;
+create trigger trg_keluar_grup after delete on public.members
+  for each row execute function public._keluar_grup_saat_hapus();
+
+-- ---------- 5) Fungsi grup ----------
+create or replace function public._grup_owner(p_token text)
+returns text language plpgsql security definer set search_path = public as $$
+declare v_name text; v_role text;
+begin
+  select name, role into v_name, v_role from public.members where token = p_token;
+  if v_name is null then raise exception 'token tidak valid'; end if;
+  if v_role <> 'OWNER' then raise exception 'hanya OWNER yang bisa mengatur grup'; end if;
+  update public.members set last_seen = now() where name = v_name;
+  return v_name;
+end $$;
+revoke all on function public._grup_owner(text) from public, anon, authenticated;
+
+create or replace function public._grup_cek_nama(p_nama text, p_kecuali bigint)
+returns text language plpgsql security definer set search_path = public as $$
+declare v text := trim(regexp_replace(coalesce(p_nama, ''), '\s+', ' ', 'g'));
+begin
+  if length(v) = 0 or length(v) > 40 then raise exception 'nama grup harus 1-40 huruf'; end if;
+  if lower(v) = 'muse talk' or lower(v) like 'grup:%' then raise exception 'nama grup itu tidak boleh dipakai'; end if;
+  if exists (select 1 from public.members m where lower(m.name) = lower(v)) then
+    raise exception 'nama grup sama dengan nama anggota, pakai nama lain';
+  end if;
+  if exists (select 1 from public.grup g where lower(g.nama) = lower(v) and g.id is distinct from p_kecuali) then
+    raise exception 'sudah ada grup dengan nama itu';
+  end if;
+  return v;
+end $$;
+revoke all on function public._grup_cek_nama(text, bigint) from public, anon, authenticated;
+
+-- Isi anggota grup persis seperti daftar (nama anggota non-OWNER yang ada; OWNER otomatis ikut).
+create or replace function public._grup_isi(p_id bigint, p_anggota text[])
+returns void language plpgsql security definer set search_path = public as $$
+declare v text; v_role text; v_n int := 0;
+begin
+  if p_anggota is null then return; end if;
+  if coalesce(array_length(p_anggota, 1), 0) > 100 then raise exception 'anggota terlalu banyak'; end if;
+  delete from public.grup_anggota where grup_id = p_id;
+  foreach v in array p_anggota loop
+    v := trim(coalesce(v, ''));
+    if v = '' then continue; end if;
+    select role into v_role from public.members where name = v;
+    if v_role is null then raise exception 'anggota "%" tidak ditemukan', v; end if;
+    if v_role = 'OWNER' then continue; end if;
+    insert into public.grup_anggota(grup_id, member_name) values (p_id, v) on conflict do nothing;
+    v_n := v_n + 1;
+  end loop;
+  if v_n = 0 then raise exception 'pilih minimal 1 anggota'; end if;
+end $$;
+revoke all on function public._grup_isi(bigint, text[]) from public, anon, authenticated;
+
+-- Daftar grup yang boleh dilihat pemilik token (OWNER: semua grup).
+create or replace function public.grup_daftar(p_token text)
+returns table (id bigint, room text, nama text, anggota text[], dibuat timestamptz)
+language plpgsql security definer set search_path = public as $$
+declare v_name text; v_role text;
+begin
+  select m.name, m.role into v_name, v_role from public.members m where m.token = p_token;
+  if v_name is null then raise exception 'token tidak valid'; end if;
+  return query
+    select g.id, 'grup:' || g.id, g.nama,
+           coalesce((select array_agg(a.member_name order by a.member_name)
+                       from public.grup_anggota a join public.members x on x.name = a.member_name
+                      where a.grup_id = g.id), '{}'::text[]),
+           g.dibuat
+      from public.grup g
+     where v_role = 'OWNER'
+        or exists (select 1 from public.grup_anggota a where a.grup_id = g.id and a.member_name = v_name)
+     order by g.nama;
+end $$;
+revoke all on function public.grup_daftar(text) from public;
+grant execute on function public.grup_daftar(text) to anon, authenticated;
+
+create or replace function public.grup_buat(p_token text, p_nama text, p_anggota text[])
+returns json language plpgsql security definer set search_path = public as $$
+declare v_owner text; v_nama text; v_id bigint;
+begin
+  v_owner := public._grup_owner(p_token);
+  if (select count(*) from public.grup) >= 50 then raise exception 'maksimal 50 grup'; end if;
+  v_nama := public._grup_cek_nama(p_nama, null);
+  if p_anggota is null then raise exception 'pilih minimal 1 anggota'; end if;
+  insert into public.grup(nama, dibuat_oleh) values (v_nama, v_owner) returning id into v_id;
+  perform public._grup_isi(v_id, p_anggota);
+  return json_build_object('id', v_id, 'room', 'grup:' || v_id, 'nama', v_nama);
+end $$;
+revoke all on function public.grup_buat(text, text, text[]) from public;
+grant execute on function public.grup_buat(text, text, text[]) to anon, authenticated;
+
+-- Ubah nama dan/atau anggota (null = tidak diubah).
+create or replace function public.grup_ubah(p_token text, p_id bigint, p_nama text default null, p_anggota text[] default null)
+returns json language plpgsql security definer set search_path = public as $$
+declare v_nama text;
+begin
+  perform public._grup_owner(p_token);
+  if not exists (select 1 from public.grup where id = p_id) then raise exception 'grup tidak ditemukan'; end if;
+  if p_nama is not null then
+    v_nama := public._grup_cek_nama(p_nama, p_id);
+    update public.grup set nama = v_nama where id = p_id;
+  end if;
+  if p_anggota is not null then
+    perform public._grup_isi(p_id, p_anggota);
+    delete from public.typing t where t.room = 'grup:' || p_id
+      and not public._anggota_boleh(t.member_name, t.room);
+  end if;
+  select nama into v_nama from public.grup where id = p_id;
+  return json_build_object('id', p_id, 'room', 'grup:' || p_id, 'nama', v_nama);
+end $$;
+revoke all on function public.grup_ubah(text, bigint, text, text[]) from public;
+grant execute on function public.grup_ubah(text, bigint, text, text[]) to anon, authenticated;
+
+-- Hapus grup beserta semua pesannya.
+create or replace function public.grup_hapus(p_token text, p_id bigint)
+returns text language plpgsql security definer set search_path = public as $$
+declare v_room text := 'grup:' || p_id;
+begin
+  perform public._grup_owner(p_token);
+  if not exists (select 1 from public.grup where id = p_id) then return 'tidak ada'; end if;
+  delete from public.messages where room = v_room;
+  if to_regclass('public.typing') is not null then execute 'delete from public.typing where room = $1' using v_room; end if;
+  if to_regclass('public.pins') is not null then execute 'delete from public.pins where room = $1' using v_room; end if;
+  delete from public.grup where id = p_id;
+  return 'dihapus';
+end $$;
+revoke all on function public.grup_hapus(text, bigint) from public;
+grant execute on function public.grup_hapus(text, bigint) to anon, authenticated;
+
+-- ---------- 6) Komentar Instagram & Facebook ----------
+do $$
+declare c record; f record; d text;
+begin
+  if to_regclass('public.komentar') is null then return; end if;
+  for c in select conname from pg_constraint
+            where conrelid = 'public.komentar'::regclass and contype = 'c'
+              and pg_get_constraintdef(oid) like '%platform%' loop
+    execute format('alter table public.komentar drop constraint %I', c.conname);
+  end loop;
+  alter table public.komentar add constraint komentar_platform_check
+    check (platform in ('yt', 'tiktok', 'ig', 'fb'));
+  -- fungsi upsert_komentar: perluas pengecekan platform tanpa mengubah bagian lain
+  for f in select p.oid from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            where n.nspname = 'public' and p.proname = 'upsert_komentar' loop
+    d := pg_get_functiondef(f.oid);
+    if position('''ig''' in d) = 0 then
+      d := replace(d, 'not in (''yt'', ''tiktok'')', 'not in (''yt'', ''tiktok'', ''ig'', ''fb'')');
+      d := replace(d, 'platform harus yt/tiktok', 'platform harus yt/tiktok/ig/fb');
+      execute d;
+    end if;
+    if position('''ig''' in pg_get_functiondef(f.oid)) = 0 then
+      raise warning 'upsert_komentar belum menerima ig/fb (format fungsi berbeda) - laporkan ke pembuat';
+    end if;
+  end loop;
+end $$;
+
 
 notify pgrst, 'reload schema';
 
